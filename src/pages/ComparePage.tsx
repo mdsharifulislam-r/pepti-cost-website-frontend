@@ -1,4 +1,12 @@
-import { useEffect, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
 import {
   Search,
   Star,
@@ -15,10 +23,19 @@ import {
 import { useSearchParams } from "react-router-dom";
 import { type ComparePeptide } from "../data/compare";
 import { useGetPeptidesQuery } from "../store/features/peptideSlice";
-import { useGetVendorItemsQuery } from "../store/features/vendorSlice";
+import {
+  useGetCompareVendorsQuery,
+  useGetVendorItemsQuery,
+} from "../store/features/vendorSlice";
+import type { IVendorItem } from "../types/peptides.type";
+import type { Pagination as PaginationInfo } from "../types/global.type";
 import IconMaker from "../helpers/iconMaker";
 import DosageTabs from "../components/DosageTabs";
-import { getBestValueVendorId, type DosageMg } from "../helpers/compareUtils";
+import {
+  getBestValueVendorId,
+  sortVendorRows,
+  type DosageMg,
+} from "../helpers/compareUtils";
 import {
   PaymentMethodIcons,
   vendorInStock,
@@ -26,6 +43,88 @@ import {
 
 const money = (n: number) => `$${n.toFixed(2)}`;
 const PAGE_LIMIT = 10;
+const SEARCH_DEBOUNCE_MS = 300;
+// Tables above the fold mount immediately; the rest mount when scrolled near.
+const EAGER_TABLE_COUNT = 2;
+const DESKTOP_QUERY = "(min-width: 1024px)"; // Tailwind `lg`
+const DEFAULT_DOSAGE: DosageMg = 10;
+
+type BatchStatus = "loading" | "ready" | "error";
+type BatchEntry = { data: IVendorItem[]; pagination: PaginationInfo };
+
+/* ---------- Performance helpers ---------- */
+
+function useDebouncedValue<T>(value: T, delay: number): T {
+  const [debounced, setDebounced] = useState(value);
+  useEffect(() => {
+    const id = window.setTimeout(() => setDebounced(value), delay);
+    return () => window.clearTimeout(id);
+  }, [value, delay]);
+  return debounced;
+}
+
+/** Lets a table render only the desktop OR the mobile layout, not both. */
+function useMediaQuery(query: string): boolean {
+  const subscribe = useCallback(
+    (onChange: () => void) => {
+      const mql = window.matchMedia(query);
+      mql.addEventListener("change", onChange);
+      return () => mql.removeEventListener("change", onChange);
+    },
+    [query],
+  );
+  return useSyncExternalStore(
+    subscribe,
+    () => window.matchMedia(query).matches,
+    () => true,
+  );
+}
+
+/**
+ * Renders a placeholder until it nears the viewport, then mounts `children`
+ * and keeps them mounted. Off-screen tables therefore send no API request.
+ */
+function LazyMount({
+  children,
+  eager = false,
+  minHeight = 260,
+}: {
+  children: ReactNode;
+  eager?: boolean;
+  minHeight?: number;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [visible, setVisible] = useState(eager);
+
+  useEffect(() => {
+    if (visible) return;
+    const node = ref.current;
+    if (!node || typeof IntersectionObserver === "undefined") {
+      setVisible(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setVisible(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "400px 0px" },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [visible]);
+
+  if (visible) return <>{children}</>;
+  return (
+    <div
+      ref={ref}
+      style={{ minHeight }}
+      className="animate-pulse rounded-2xl border border-slate-100 bg-white shadow-card"
+    />
+  );
+}
 
 function openVendor(vendor: string, peptide: string, url?: string) {
   const target =
@@ -365,41 +464,83 @@ function ComparisonTable({
   peptideId,
   onVisit,
   searchTerm = "",
+  batch,
+  batchStatus,
 }: {
   peptide: ComparePeptide;
   peptideId: string;
   searchTerm?: string;
   onVisit: (info: VisitInfo) => void;
+  /** This peptide's page-1 rows from the shared /vendor/compare request. */
+  batch?: BatchEntry;
+  batchStatus: BatchStatus;
 }) {
   const [sortKey, setSortKey] = useState<SortKey>("price");
-  const [selectedDosage, setSelectedDosage] = useState<DosageMg>(10);
+  const [selectedDosage, setSelectedDosage] = useState<DosageMg>(DEFAULT_DOSAGE);
   const [page, setPage] = useState(1);
+  const isDesktop = useMediaQuery(DESKTOP_QUERY);
+
+  // Peptide/search changes remount this component (see `key` in the parent),
+  // so only the dosage needs a manual page reset. Doing it in the same update
+  // avoids the extra request a reset-in-useEffect would send for the old page.
+  const changeDosage = (dosage: DosageMg) => {
+    setSelectedDosage(dosage);
+    setPage(1);
+  };
+
+  // The default view (page 1, default dosage, no search) is served by the one
+  // shared /vendor/compare request. Only other pages, dosages or searches
+  // hit /vendor for this peptide. If the batch request fails, fall back to /vendor.
+  const fromBatch =
+    page === 1 &&
+    selectedDosage === DEFAULT_DOSAGE &&
+    !searchTerm &&
+    batchStatus !== "error";
 
   const {
     data: peptideItems,
     isLoading,
     isFetching,
-  } = useGetVendorItemsQuery({
-    peptide: peptideId,
-    page,
-    limit: PAGE_LIMIT,
-    searchTerm: searchTerm,
-    unit: selectedDosage.toString(),
-  });
+  } = useGetVendorItemsQuery(
+    {
+      peptide: peptideId,
+      page,
+      limit: PAGE_LIMIT,
+      ...(searchTerm ? { searchTerm } : {}),
+      unit: selectedDosage.toString(),
+    },
+    { skip: fromBatch },
+  );
 
-  // Reset to page 1 whenever the peptide, search filter, or dosage changes
-  useEffect(() => {
-    setPage(1);
-  }, [peptideId, searchTerm, selectedDosage]);
+  const source = fromBatch
+    ? batchStatus === "ready"
+      ? batch
+      : undefined
+    : peptideItems;
+  const rows = useMemo(
+    () => sortVendorRows(source?.data ?? [], sortKey),
+    [source?.data, sortKey],
+  );
+  const bestValueId = useMemo(() => getBestValueVendorId(rows), [rows]);
+  const pagination = source?.pagination;
+  const isPageLoading = fromBatch
+    ? batchStatus === "loading"
+    : isLoading || isFetching;
 
-  const rows = peptideItems?.data || [];
-  const bestValueId = getBestValueVendorId(rows);
-  const pagination = peptideItems?.pagination;
-  const isPageLoading = isLoading || isFetching;
-
-  // Nothing to show — only bail once we're sure (not while still loading)
   if (!isPageLoading && !rows.length) {
-    return <></>;
+    return (
+      <div className="overflow-hidden rounded-2xl border border-slate-100 bg-white shadow-card">
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-4 sm:px-6">
+          <h2 className="text-[15px] font-bold text-ink sm:text-[18px]">
+            COMPARE PRICES: {peptide.name.toUpperCase()}
+          </h2>
+          <DosageTabs value={selectedDosage} onChange={changeDosage} />
+        </div>
+        <p className="px-6 pb-6 text-[14px] text-slate-500">
+          No vendors list this peptide at {selectedDosage} mg.
+        </p>
+      </div>
+    );
   }
 
   return (
@@ -410,7 +551,7 @@ function ComparisonTable({
           COMPARE PRICES: {peptide.name.toUpperCase()}
         </h2>
         <div className="flex flex-wrap items-center gap-3">
-          <DosageTabs value={selectedDosage} onChange={setSelectedDosage} />
+          <DosageTabs value={selectedDosage} onChange={changeDosage} />
           <span className="rounded-full bg-brand-50 px-2.5 py-1 text-[11px] font-bold uppercase tracking-wide text-brand-700">
             {peptide?.category}
           </span>
@@ -418,7 +559,8 @@ function ComparisonTable({
       </div>
 
       {/* Desktop: full table (fits without scroll from lg up) */}
-      <div className="hidden overflow-x-auto lg:block">
+      {isDesktop ? (
+      <div className="overflow-x-auto">
         <table className="w-full min-w-[1240px] border-collapse">
           <thead>
             <tr className="bg-brand-600 text-[11px] font-bold uppercase tracking-wider text-white/90">
@@ -635,13 +777,9 @@ function ComparisonTable({
           </tbody>
         </table>
       </div>
-
-      {/* Mobile / tablet: stacked cards (no horizontal scroll) */}
-      <div className="lg:hidden">
-        <div className="space-y-3 px-4 pb-3 sm:px-6">
-          <DosageTabs value={selectedDosage} onChange={setSelectedDosage} />
-        </div>
-
+      ) : (
+      /* Mobile / tablet: stacked cards (no horizontal scroll) */
+      <div>
         {/* Sort control */}
         <div className="flex items-center gap-2 px-4 pb-3 sm:px-6">
           <span className="text-[12px] font-semibold uppercase tracking-wide text-slate-400">
@@ -811,6 +949,7 @@ function ComparisonTable({
               })}
         </div>
       </div>
+      )}
 
       {/* Traditional pagination — shared by desktop table and mobile cards */}
       {pagination && (
@@ -830,12 +969,44 @@ export default function ComparePage() {
   const [query, setQuery] = useState(searchParams.get("q") ?? "");
   const [medicine, setMedicine] = useState("All");
   const [visit, setVisit] = useState<VisitInfo | null>(null);
-  console.log(visit, medicine);
+  const debouncedQuery = useDebouncedValue(query.trim(), SEARCH_DEBOUNCE_MS);
   const { data: peptideData } = useGetPeptidesQuery();
-  const peptides = peptideData?.data || [];
-  const filteredPeptides = peptides.filter((p) =>
-    medicine === "All" ? true : p.name === medicine,
-  );
+  const peptides = useMemo(() => peptideData?.data ?? [], [peptideData]);
+  // One request for every table's default view instead of one per peptide.
+  const {
+    data: compareData,
+    isLoading: compareLoading,
+    isError: compareError,
+  } = useGetCompareVendorsQuery({
+    unit: String(DEFAULT_DOSAGE),
+    limit: PAGE_LIMIT,
+  });
+  const batchStatus: BatchStatus = compareError
+    ? "error"
+    : compareLoading || !compareData
+      ? "loading"
+      : "ready";
+
+  // The search box filters peptides by name on the client, so typing
+  // "BPC" shows only the BPC tables instead of re-querying every table.
+  // If no peptide name matches, the text is sent to the API as a vendor search.
+  const { visiblePeptides, tableSearch } = useMemo(() => {
+    if (medicine !== "All") {
+      return {
+        visiblePeptides: peptides.filter((p) => p.name === medicine),
+        tableSearch: debouncedQuery,
+      };
+    }
+    if (!debouncedQuery) return { visiblePeptides: peptides, tableSearch: "" };
+
+    const needle = debouncedQuery.toLowerCase();
+    const nameMatches = peptides.filter((p) =>
+      p.name.toLowerCase().includes(needle),
+    );
+    return nameMatches.length
+      ? { visiblePeptides: nameMatches, tableSearch: "" }
+      : { visiblePeptides: peptides, tableSearch: debouncedQuery };
+  }, [peptides, medicine, debouncedQuery]);
 
   return (
     <div className="bg-[#f7fafd]">
@@ -878,7 +1049,17 @@ export default function ComparePage() {
 
           {/* peptide category filter */}
           <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-4">
-            {peptides?.map((peptide) => {
+            <button
+              onClick={() => setMedicine("All")}
+              className={`rounded-full border px-4 py-2 text-[13.5px] font-semibold transition-colors ${
+                medicine === "All"
+                  ? "border-brand-600 bg-brand-600 text-white shadow-sm shadow-brand-600/25"
+                  : "border-slate-200 bg-white text-slate-600 hover:border-brand-300 hover:text-brand-600"
+              }`}
+            >
+              All
+            </button>
+            {peptides.map((peptide) => {
               const isActive = medicine === peptide.name;
               return (
                 <button
@@ -900,15 +1081,20 @@ export default function ComparePage() {
 
       {/* Results */}
       <section className="mx-auto max-w-7xl space-y-6 px-4 py-6 pb-16 sm:px-6">
-        {filteredPeptides?.length > 0 ? (
-          filteredPeptides.map((p) => (
-            <ComparisonTable
-              key={p.name}
-              peptideId={p._id}
-              peptide={p as any}
-              searchTerm={query}
-              onVisit={setVisit}
-            />
+        {visiblePeptides.length > 0 ? (
+          visiblePeptides.map((p, index) => (
+            <LazyMount key={p._id} eager={index < EAGER_TABLE_COUNT}>
+              <ComparisonTable
+                // Remount on search change so the table starts again at page 1.
+                key={`${p._id}-${tableSearch}`}
+                peptideId={p._id}
+                peptide={p as any}
+                searchTerm={tableSearch}
+                onVisit={setVisit}
+                batch={compareData?.data?.[p._id]}
+                batchStatus={batchStatus}
+              />
+            </LazyMount>
           ))
         ) : (
           <p className="py-16 text-center text-[15px] text-slate-500">

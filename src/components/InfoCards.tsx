@@ -1,10 +1,10 @@
 import { Flame, DollarSign, Building2, ArrowRight, Star } from "lucide-react";
 import { Link } from "react-router-dom";
-import { vendors } from "../data/vendors";
 import {
   useGetBiggestSavingsQuery,
   useGetLowestItemsQuery,
   useGetTopRatedVendorsQuery,
+  useGetVendorsQuery,
 } from "../store/features/vendorSlice";
 import IconMaker from "../helpers/iconMaker";
 
@@ -17,6 +17,7 @@ export default function InfoCards() {
     useGetBiggestSavingsQuery();
   const { data: topRatedVendorsData, isLoading: isTopRatedLoading } =
     useGetTopRatedVendorsQuery();
+  const { data: supplierList } = useGetVendorsQuery({ page: 1, limit: 1 });
 
   const lowestItems = lowestItemsData?.data;
   const biggestSavings = biggestSavingsData?.data;
@@ -110,7 +111,7 @@ export default function InfoCards() {
               title="TOP RATED VENDORS"
             />
             <span className="rounded-md bg-brand-600 px-2 py-0.5 text-[11px] font-bold text-white">
-              {vendors.length}
+              {supplierList?.pagination?.total ?? 0}
             </span>
           </div>
           <div className="mt-4 divide-y divide-slate-100">
@@ -120,7 +121,7 @@ export default function InfoCards() {
                 ))
               : topRatedVendors?.map((v) => (
                   <div
-                    key={v.name}
+                    key={v._id}
                     className="flex items-center justify-between py-3 text-[14px]"
                   >
                     <div className="flex items-center gap-2.5">

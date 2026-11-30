@@ -59,7 +59,7 @@ function VendorCardSkeleton() {
 export default function VendorsPage() {
   const [page, setPage] = useState(1);
   const [vendors, setVendors] = useState<IVendorList[]>([]);
-  const [hasMore, setHasMore] = useState(true);
+  const [hasMore, setHasMore] = useState(false);
 
   const {
     data: VendorListData,
@@ -72,13 +72,16 @@ export default function VendorsPage() {
 
   // Append each page's results to the running list
   useEffect(() => {
-    if (!VendorListData?.data) return;
-
-    setVendors((prev) =>
-      page === 1 ? VendorListData.data : [...prev, ...VendorListData.data],
-    );
-
+    if (!VendorListData?.data || !VendorListData.pagination) return;
     const { page: currentPage, totalPage } = VendorListData.pagination;
+    if (currentPage !== page) return;
+
+    setVendors((prev) => {
+      if (currentPage === 1) return VendorListData.data;
+      const seen = new Set(prev.map((vendor) => vendor._id));
+      const next = VendorListData.data.filter((vendor) => !seen.has(vendor._id));
+      return [...prev, ...next];
+    });
     setHasMore(currentPage < totalPage);
   }, [VendorListData, page]);
 
@@ -229,10 +232,16 @@ export default function VendorsPage() {
                         From
                       </div>
                       <div className="text-[16px] font-bold text-brand-600">
-                        {money(v.minPrice)}
-                        <span className="text-[11px] font-medium text-slate-400">
-                          /mg
-                        </span>
+                        {v.minPrice != null ? (
+                          <>
+                            {money(v.minPrice)}
+                            <span className="text-[11px] font-medium text-slate-400">
+                              /mg
+                            </span>
+                          </>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
                       </div>
                     </div>
                     <button

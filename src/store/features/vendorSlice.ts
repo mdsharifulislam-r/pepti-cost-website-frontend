@@ -1,4 +1,4 @@
-import { ApiResponse } from "../../types/global.type";
+import { ApiResponse, Pagination } from "../../types/global.type";
 import { IVendorItem } from "../../types/peptides.type";
 import { IVendorList } from "../../types/vendorlist.type";
 import { api } from "../baseApi";
@@ -16,6 +16,15 @@ const vendorSlice = api.injectEndpoints({
             query: (params) => ({
                 method: "GET",
                 url: "/vendor",
+                params
+            }),
+        }),
+
+        // First page of vendor rows for every peptide in one request, keyed by peptide id.
+        getCompareVendors: builder.query<ApiResponse<Record<string, { data: IVendorItem[], pagination: Pagination }>>, { unit: string, limit?: number, peptides?: string }>({
+            query: (params) => ({
+                method: "GET",
+                url: "/vendor/compare",
                 params
             }),
         }),
@@ -47,6 +56,7 @@ const vendorSlice = api.injectEndpoints({
 export const {
     useGetVendorsQuery,
     useGetVendorItemsQuery,
+    useGetCompareVendorsQuery,
     useGetLowestItemsQuery,
     useGetBiggestSavingsQuery,
     useGetTopRatedVendorsQuery
